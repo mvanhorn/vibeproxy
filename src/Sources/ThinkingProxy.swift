@@ -8,12 +8,15 @@ import Network
  Model name pattern:
  - `*-thinking-NUMBER` → Custom token budget (e.g., claude-sonnet-4-5-20250929-thinking-5000)
  
- The proxy strips the suffix and adds the `thinking` parameter to the request body
- before forwarding to CLIProxyAPI.
+ The proxy strips the suffix before forwarding to CLIProxyAPI.
+ Anthropic messages requests get a `thinking` object (numeric budget, or adaptive
+ for Opus 4.6+). OpenAI chat completions get `reasoning_effort` instead: an
+ explicit value is preserved, otherwise the fallback is `low`. Effort is
+ categorical, so the chat branch does not promise the numeric token budget.
  
  Examples:
- - claude-sonnet-4-5-20250929-thinking-2000 → 2,000 token budget
- - claude-sonnet-4-5-20250929-thinking-8000 → 8,000 token budget
+ - claude-sonnet-4-5-20250929-thinking-2000 on /v1/messages → 2,000 token budget
+ - claude-haiku-4-5-20251001-thinking-2000 on /v1/chat/completions → reasoning_effort low
  */
 struct VercelGatewayConfig {
     var enabled: Bool
@@ -46,6 +49,9 @@ class ThinkingProxy {
         static let headroomRatio = 0.1
         static let vercelGatewayHost = "ai-gateway.vercel.sh"
         static let anthropicVersion = "2023-06-01"
+        /// Verified OpenAI effort that enables reasoning without a token budget.
+        static let chatFallbackReasoningEffort = "low"
+        static let vercelMessagesPath = "/v1/messages"
     }
     
     /**
@@ -319,14 +325,20 @@ class ThinkingProxy {
         // Try to parse and modify JSON body for POST requests
         var modifiedBody = bodyString
         var thinkingEnabled = false
-        var matchedCopilotAlias = false
+        var routesToVercelMessages = false
         
         if method == "POST" && !bodyString.isEmpty {
             let aliasRewrite = ModelAliasMapper.rewriteModelIfAlias(in: bodyString)
             modifiedBody = aliasRewrite.body
-            matchedCopilotAlias = aliasRewrite.matchedAlias
 
-            if let result = processThinkingParameter(jsonString: modifiedBody) {
+            // Vercel forwards Claude (except Copilot aliases) to the messages API.
+            // Suffix translation follows that destination, not the client path.
+            routesToVercelMessages = vercelConfig.isActive
+                && !aliasRewrite.matchedAlias
+                && isClaudeModelRequest(body: modifiedBody)
+            let destinationPath = routesToVercelMessages ? Config.vercelMessagesPath : rewrittenPath
+
+            if let result = processThinkingParameter(jsonString: modifiedBody, destinationPath: destinationPath) {
                 modifiedBody = result.0
                 thinkingEnabled = result.1
             }
@@ -337,9 +349,9 @@ class ThinkingProxy {
         }
         
         // Route Claude requests through Vercel AI Gateway when configured
-        if vercelConfig.isActive && method == "POST" && isClaudeModelRequest(body: modifiedBody) && !matchedCopilotAlias {
+        if routesToVercelMessages {
             NSLog("[ThinkingProxy] Routing Claude request via Vercel AI Gateway")
-            forwardToVercel(method: method, path: "/v1/messages", version: httpVersion, headers: headers, body: modifiedBody, thinkingEnabled: thinkingEnabled, originalConnection: connection)
+            forwardToVercel(method: method, path: Config.vercelMessagesPath, version: httpVersion, headers: headers, body: modifiedBody, thinkingEnabled: thinkingEnabled, originalConnection: connection)
             return
         }
         
@@ -403,10 +415,26 @@ class ThinkingProxy {
     }
     
     /**
-     Processes the JSON body to add thinking parameter if model name has a thinking suffix
-     Returns tuple of (modifiedJSON, needsTransformation)
+     OpenAI chat-completions routes. Query strings are ignored so
+     `/v1/chat/completions?stream=true` and `/api/v1/chat/completions` both match.
      */
-    private func processThinkingParameter(jsonString: String) -> (String, Bool)? {
+    static func isChatCompletionsPath(_ path: String) -> Bool {
+        let pathOnly: String
+        if let query = path.firstIndex(of: "?") {
+            pathOnly = String(path[..<query])
+        } else {
+            pathOnly = path
+        }
+        return pathOnly == "/v1/chat/completions" || pathOnly == "/api/v1/chat/completions"
+    }
+
+    /**
+     Processes the JSON body to add thinking parameters if the model name has a thinking suffix.
+     `destinationPath` is the path the request will be forwarded to (client path, or the Vercel
+     messages path when that route is selected).
+     Returns tuple of (modifiedJSON, needsTransformation).
+     */
+    func processThinkingParameter(jsonString: String, destinationPath: String) -> (String, Bool)? {
         guard let jsonData = jsonString.data(using: .utf8),
               var json = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
               let model = json["model"] as? String else {
@@ -438,61 +466,72 @@ class ThinkingProxy {
             }
             json["model"] = cleanModel
             
-            // Only add thinking parameter if it's a valid integer
+            // Only add thinking parameters if it's a valid positive integer
             if let budget = Int(budgetString), budget > 0 {
-                let effectiveBudget = min(budget, Config.hardTokenCap - 1)
-                if effectiveBudget != budget {
-                    NSLog("[ThinkingProxy] Adjusted thinking budget from \(budget) to \(effectiveBudget) to stay within limits")
-                }
-
-                // Claude Opus 4.6+ requires adaptive thinking; older models use enabled+budget_tokens
-                let isAdaptiveModel = cleanModel.contains("opus-4-6") || cleanModel.contains("opus-4-7")
-                if isAdaptiveModel {
-                    json["thinking"] = ["type": "adaptive"]
-                    NSLog("[ThinkingProxy] Using adaptive thinking for model '\(cleanModel)'")
+                if Self.isChatCompletionsPath(destinationPath) {
+                    // OpenAI effort is categorical. Keep an explicit value; otherwise
+                    // request the verified low effort. Skip the Anthropic thinking
+                    // object and max-token headroom on this branch.
+                    let explicitEffort = (json["reasoning_effort"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                    let effort = explicitEffort ?? Config.chatFallbackReasoningEffort
+                    json["reasoning_effort"] = effort
+                    let effortSource = explicitEffort == nil ? "defaulted" : "supplied"
+                    NSLog("[ThinkingProxy] Transformed model '\(model)' → '\(cleanModel)' with \(effortSource) reasoning_effort")
                 } else {
-                    json["thinking"] = [
-                        "type": "enabled",
-                        "budget_tokens": effectiveBudget
-                    ]
-                }
-                
-                // Ensure max token limits are greater than the thinking budget
-                // Claude requires: max_output_tokens (or legacy max_tokens) > thinking.budget_tokens
-                // (only relevant for non-adaptive models, but safe to set for all)
-                let tokenHeadroom = max(Config.minimumHeadroom, Int(Double(effectiveBudget) * Config.headroomRatio))
-                let desiredMaxTokens = effectiveBudget + tokenHeadroom
-                var requiredMaxTokens = min(desiredMaxTokens, Config.hardTokenCap)
-                if requiredMaxTokens <= effectiveBudget {
-                    requiredMaxTokens = min(effectiveBudget + 1, Config.hardTokenCap)
-                }
-                
-                let hasMaxOutputTokensField = json.keys.contains("max_output_tokens")
-                var adjusted = false
-                
-                if let currentMaxTokens = json["max_tokens"] as? Int {
-                    if currentMaxTokens <= effectiveBudget {
-                        json["max_tokens"] = requiredMaxTokens
+                    let effectiveBudget = min(budget, Config.hardTokenCap - 1)
+                    if effectiveBudget != budget {
+                        NSLog("[ThinkingProxy] Adjusted thinking budget from \(budget) to \(effectiveBudget) to stay within limits")
                     }
-                    adjusted = true
-                }
-                
-                if let currentMaxOutputTokens = json["max_output_tokens"] as? Int {
-                    if currentMaxOutputTokens <= effectiveBudget {
-                        json["max_output_tokens"] = requiredMaxTokens
-                    }
-                    adjusted = true
-                }
-                
-                if !adjusted {
-                    if hasMaxOutputTokensField {
-                        json["max_output_tokens"] = requiredMaxTokens
+
+                    // Claude Opus 4.6+ requires adaptive thinking; older models use enabled+budget_tokens
+                    let isAdaptiveModel = cleanModel.contains("opus-4-6") || cleanModel.contains("opus-4-7")
+                    if isAdaptiveModel {
+                        json["thinking"] = ["type": "adaptive"]
+                        NSLog("[ThinkingProxy] Using adaptive thinking for model '\(cleanModel)'")
                     } else {
-                        json["max_tokens"] = requiredMaxTokens
+                        json["thinking"] = [
+                            "type": "enabled",
+                            "budget_tokens": effectiveBudget
+                        ]
                     }
+                    
+                    // Ensure max token limits are greater than the thinking budget
+                    // Claude requires: max_output_tokens (or legacy max_tokens) > thinking.budget_tokens
+                    // (only relevant for non-adaptive models, but safe to set for all)
+                    let tokenHeadroom = max(Config.minimumHeadroom, Int(Double(effectiveBudget) * Config.headroomRatio))
+                    let desiredMaxTokens = effectiveBudget + tokenHeadroom
+                    var requiredMaxTokens = min(desiredMaxTokens, Config.hardTokenCap)
+                    if requiredMaxTokens <= effectiveBudget {
+                        requiredMaxTokens = min(effectiveBudget + 1, Config.hardTokenCap)
+                    }
+                    
+                    let hasMaxOutputTokensField = json.keys.contains("max_output_tokens")
+                    var adjusted = false
+                    
+                    if let currentMaxTokens = json["max_tokens"] as? Int {
+                        if currentMaxTokens <= effectiveBudget {
+                            json["max_tokens"] = requiredMaxTokens
+                        }
+                        adjusted = true
+                    }
+                    
+                    if let currentMaxOutputTokens = json["max_output_tokens"] as? Int {
+                        if currentMaxOutputTokens <= effectiveBudget {
+                            json["max_output_tokens"] = requiredMaxTokens
+                        }
+                        adjusted = true
+                    }
+                    
+                    if !adjusted {
+                        if hasMaxOutputTokensField {
+                            json["max_output_tokens"] = requiredMaxTokens
+                        } else {
+                            json["max_tokens"] = requiredMaxTokens
+                        }
+                    }
+                    
+                    NSLog("[ThinkingProxy] Transformed model '\(model)' → '\(cleanModel)' with thinking budget \(effectiveBudget)")
                 }
-                
-                NSLog("[ThinkingProxy] Transformed model '\(model)' → '\(cleanModel)' with thinking budget \(effectiveBudget)")
             } else {
                 // Invalid number - just strip suffix and use vanilla model
                 NSLog("[ThinkingProxy] Stripped invalid thinking suffix from '\(model)' → '\(cleanModel)' (no thinking)")
